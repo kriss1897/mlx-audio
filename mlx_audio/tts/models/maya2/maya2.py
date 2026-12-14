@@ -200,6 +200,43 @@ class Model(nn.Module):
             self._codec.eval()
         return self._codec
 
+    def quantize_backbone(self, bits=4, group_size=64):
+        """OPT-IN, lossy: requantize the backbone Qwen3 linears to `bits`.
+
+        The 8-bit checkpoint stores `backbone.lm` linears as
+        `nn.QuantizedLinear`, so this performs a lossy dequantize -> quantize
+        pass per layer; leaves `embed_tokens` and `cb0_head` untouched.
+        """
+        for _, mod in self.backbone.lm.named_modules():
+            if isinstance(mod, nn.QuantizedLinear):
+                if mod.bits == bits and mod.group_size == group_size:
+                    continue
+                biases = mod.get("biases")
+                w = mx.dequantize(
+                    mod.weight,
+                    mod.scales,
+                    biases,
+                    group_size=mod.group_size,
+                    bits=mod.bits,
+                    mode=mod.mode,
+                )
+                mod.weight, mod.scales, *new_biases = mx.quantize(
+                    w, group_size, bits, mode=mod.mode
+                )
+                mod.biases = new_biases[0] if new_biases else None
+                mod.group_size = group_size
+                mod.bits = bits
+                mx.eval(mod.weight, mod.scales, *new_biases)
+        nn.quantize(
+            self.backbone.lm,
+            group_size=group_size,
+            bits=bits,
+            class_predicate=lambda _, m: isinstance(m, nn.Linear),
+        )
+        mx.eval(self.backbone.lm.parameters())
+        mx.clear_cache()
+        return self
+
     def _reference(self, audio, mode):
         if isinstance(audio, (str, Path)):
             audio, sample_rate = audio_read(str(audio), dtype="float32")
