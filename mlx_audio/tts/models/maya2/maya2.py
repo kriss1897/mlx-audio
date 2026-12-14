@@ -358,52 +358,66 @@ class Model(nn.Module):
             pending.clear()
             return item
 
+        eos = self.config.codebook_size
+        use_penalty = bool(presence_window and presence_penalty)
+        # Device-side window of the last `presence_window` codebook-0 ids (-1 = empty).
+        ring = mx.full((max(presence_window, 1),), -1, dtype=mx.int32)
+        vocab_ids = mx.arange(eos + 1, dtype=mx.int32)
+        cb0_sampler = make_sampler(temp=0.0 if temperature == 0 else 1.0)
+
+        def frame(hidden, logits, ring):
+            """Whole per-frame graph, lazily built: EOS stats, cb0, depth codes,
+            Mimi decode and the next backbone step. No host sync inside."""
+            scaled = logits[:, -1].astype(mx.float32) / (temperature or 1.0)
+            if use_penalty:
+                seen = (ring[:, None] == vocab_ids[None, :]).any(axis=0)
+                scaled = mx.where(seen[None], scaled - presence_penalty, scaled)
+            if top_k:
+                k = min(top_k, scaled.shape[-1])
+                threshold = mx.min(mx.topk(scaled, k, axis=-1), axis=-1, keepdims=True)
+                scaled = mx.where(scaled < threshold, -mx.inf, scaled)
+            if top_p < 1:
+                scaled = apply_top_p(
+                    scaled - mx.logsumexp(scaled, axis=-1, keepdims=True), top_p
+                )
+            probs = mx.softmax(scaled, axis=-1)
+            eos_prob = probs[0, eos]
+            stats = mx.stack([eos_prob, (mx.argmax(probs, axis=-1)[0] == eos)])
+            # Keep codebook zero's sampling support valid when EOS dominates top-k.
+            masked = scaled.at[:, eos].add(-mx.inf)
+            fallback = logits[:, -1].astype(mx.float32).at[:, eos].add(-mx.inf)
+            masked = mx.where(mx.any(mx.isfinite(masked)), masked, fallback)
+            cb0 = cb0_sampler(masked)
+            codes = self.depth.generate(
+                hidden[:, -1], cb0, memory, depth_temperature, depth_top_k
+            )
+            pcm = decoder.decode_frames(codes[:, :, None])
+            if use_penalty:
+                ring = mx.concatenate([ring[1:], cb0.astype(mx.int32).reshape(1)])
+            hidden, logits = self(self.audio_in.frames(codes)[:, None], cache)
+            outs = (stats, pcm, hidden, logits, ring)
+            mx.async_eval(*outs)
+            return outs
+
         try:
             hidden, logits = self(embeddings, cache)
             mx.eval(hidden, logits)
             prompt_time = time.perf_counter() - start
+            current = frame(hidden, logits, ring) if max_tokens > 0 else None
             for _ in range(max_tokens):
-                scaled = logits[:, -1].astype(mx.float32) / (temperature or 1.0)
-                if history and presence_window and presence_penalty:
-                    ids = mx.array(sorted(set(history[-presence_window:])))
-                    scaled = scaled.at[:, ids].add(-presence_penalty)
-                if top_k:
-                    threshold = mx.sort(scaled, axis=-1)[
-                        :, -min(top_k, scaled.shape[-1]) :
-                    ][:, :1]
-                    scaled = mx.where(scaled < threshold, -mx.inf, scaled)
-                if top_p < 1:
-                    scaled = apply_top_p(
-                        scaled - mx.logsumexp(scaled, axis=-1, keepdims=True), top_p
-                    )
-                probs = mx.softmax(scaled, axis=-1)
-                eos = self.config.codebook_size
-                eos_prob = probs[0, eos].item()
+                stats, pcm, hidden, logits, ring = current
+                # Enqueue the next frame speculatively so the GPU never waits on the
+                # host; it is simply dropped if this frame turns out to be the end.
+                current = frame(hidden, logits, ring)
+                eos_prob, eos_top = stats.tolist()  # the single host sync per frame
                 if total_frames >= min_tokens:
                     hazard = 1 - (1 - hazard) * (1 - eos_prob)
-                    if (
-                        mx.argmax(probs, axis=-1).item() == eos
-                        or eos_prob >= 0.35
-                        or hazard >= 0.6
-                    ):
+                    if eos_top or eos_prob >= 0.35 or hazard >= 0.6:
                         break
-                # Keep codebook zero's sampling support valid when EOS dominates top-k.
-                scaled = scaled.at[:, eos].add(-mx.inf)
-                if not mx.any(mx.isfinite(scaled)).item():
-                    scaled = logits[:, -1].astype(mx.float32).at[:, eos].add(-mx.inf)
-                cb0 = make_sampler(temp=0.0 if temperature == 0 else 1.0)(scaled)
-                codes = self.depth.generate(
-                    hidden[:, -1], cb0, memory, depth_temperature, depth_top_k
-                )
-                mx.eval(codes)
                 if stream and len(pending) >= chunk_frames:
                     yield result(False)
-                pending.append(decoder.decode_frames(codes[:, :, None]))
-                mx.eval(pending[-1])
-                history.append(cb0.item())
+                pending.append(pcm)
                 total_frames += 1
-                feedback = self.audio_in.frames(codes)[:, None]
-                hidden, logits = self(feedback, cache)
             if pending:
                 yield result(True)
         finally:
