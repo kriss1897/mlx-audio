@@ -324,6 +324,9 @@ class Model(nn.Module):
             raise ValueError("Temperatures and top_k must be nonnegative")
         if not 0 < top_p <= 1 or presence_window < 0:
             raise ValueError("top_p must be in (0, 1] and presence_window nonnegative")
+        if num_codebooks is None:
+            # per-model default set by load_live(quality=...); full count otherwise
+            num_codebooks = getattr(self, "default_num_codebooks", None)
         n_codebooks = (
             self.config.num_codebooks
             if num_codebooks is None
