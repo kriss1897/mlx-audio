@@ -132,6 +132,22 @@ class DepthDecoder(nn.Module):
             for level in range(1, codes.shape[1])
         ]
 
+    def quantize(self, bits=8, group_size=64):
+        """OPT-IN, lossy: quantize the depth decoder's big linears (self-attn/MLP
+        blocks, cross-attn, per-level heads). Depth decoding is memory-bandwidth
+        bound (31 sequential levels, ~80 MB of fp16 weights each), so this cuts
+        its time roughly in proportion to bits. Changes the generated audio."""
+        nn.quantize(
+            self,
+            group_size=group_size,
+            bits=bits,
+            class_predicate=lambda path, m: isinstance(m, nn.Linear)
+            and path.split(".")[0] in ("groups", "cross", "heads"),
+        )
+        mx.eval(self.parameters())
+        self._compiled.fns.clear()
+        return self
+
     def _generate(self, hidden, cb0, memory, temperature, top_k):
         sampler = make_sampler(temp=temperature, top_k=min(top_k, self.n_codes))
         # With a single memory token the cross block is a per-layer constant
