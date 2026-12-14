@@ -370,9 +370,9 @@ class Model(nn.Module):
         block = chunk_frames
         all_codes, blocks = [], {}
 
-        def frame(hidden, logits, ring):
-            """Whole per-frame graph, lazily built: EOS stats, cb0, depth codes,
-            Mimi decode and the next backbone step. No host sync inside."""
+        def stage_a(logits, ring):
+            """Codebook-0 decision for one frame (tiny graph, evaluated first so the
+            host can learn about EOS as early as possible): EOS stats and cb0."""
             scaled = logits[:, -1].astype(mx.float32) / (temperature or 1.0)
             if use_penalty:
                 seen = (ring[:, None] == vocab_ids[None, :]).any(axis=0)
@@ -393,6 +393,14 @@ class Model(nn.Module):
             fallback = logits[:, -1].astype(mx.float32).at[:, eos].add(-mx.inf)
             masked = mx.where(mx.any(mx.isfinite(masked)), masked, fallback)
             cb0 = cb0_sampler(masked)
+            if use_penalty:
+                ring = mx.concatenate([ring[1:], cb0.astype(mx.int32).reshape(1)])
+            mx.async_eval(stats, cb0, ring)
+            return stats, cb0, ring
+
+        def stage_b(hidden, cb0):
+            """Rest of the frame, lazily built: depth codes, Mimi block decode and
+            the next backbone step. No host sync inside."""
             codes = self.depth.generate(
                 hidden[:, -1], cb0, memory, depth_temperature, depth_top_k
             )
@@ -405,12 +413,15 @@ class Model(nn.Module):
                     mx.concatenate(all_codes[j - block + 1 :], axis=-1), chunked=True
                 )
                 blocks[j] = pcm
-            if use_penalty:
-                ring = mx.concatenate([ring[1:], cb0.astype(mx.int32).reshape(1)])
             hidden, logits = self(self.audio_in.frames(codes)[:, None], cache)
-            outs = (stats, pcm, hidden, logits, ring)
+            outs = (pcm, hidden, logits)
             mx.async_eval(*(o for o in outs if o is not None))
             return outs
+
+        def frame(hidden, logits, ring):
+            stats, cb0, ring = stage_a(logits, ring)
+            pcm, hidden, logits = stage_b(hidden, cb0)
+            return stats, pcm, hidden, logits, ring
 
         try:
             hidden, logits = self(embeddings, cache)
