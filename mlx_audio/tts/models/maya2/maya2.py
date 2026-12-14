@@ -269,6 +269,7 @@ class Model(nn.Module):
         min_tokens=2,
         stream=False,
         streaming_interval=0.32,
+        first_streaming_interval=None,
         speed=1.0,
         normalize=True,
         **kwargs,
@@ -322,6 +323,12 @@ class Model(nn.Module):
         decoder = MimiStreamingDecoder(self._load_codec())
         pending, history = [], []
         chunk_frames = max(1, round(streaming_interval * self.config.frame_rate))
+        # Optionally a smaller first chunk (lower time-to-first-audio).
+        first_frames = (
+            chunk_frames
+            if first_streaming_interval is None
+            else max(1, round(first_streaming_interval * self.config.frame_rate))
+        )
         hazard, total_frames, segment = 0.0, 0, 0
         pending_frames = 0
         prompt_time = 0.0
@@ -367,8 +374,16 @@ class Model(nn.Module):
         vocab_ids = mx.arange(eos + 1, dtype=mx.int32)
         cb0_sampler = make_sampler(temp=0.0 if temperature == 0 else 1.0)
 
-        block = chunk_frames
-        all_codes, blocks = [], {}
+        all_codes, blocks, bsize = [], {}, {}
+
+        def block_start(j):
+            """Start index of the decode block that ends at frame j, else None."""
+            n = j + 1
+            if n == first_frames:
+                return 0
+            if n > first_frames and (n - first_frames) % chunk_frames == 0:
+                return n - chunk_frames
+            return None
 
         def stage_a(logits, ring):
             """Codebook-0 decision for one frame (tiny graph, evaluated first so the
@@ -407,12 +422,14 @@ class Model(nn.Module):
             all_codes.append(codes[:, :, None])
             j = len(all_codes) - 1
             pcm = None
-            if (j + 1) % block == 0:
+            start_j = block_start(j)
+            if start_j is not None:
                 # Decode a whole block of frames in one Mimi step (cheaper per frame).
                 pcm = decoder.decode_frames(
-                    mx.concatenate(all_codes[j - block + 1 :], axis=-1), chunked=True
+                    mx.concatenate(all_codes[start_j : j + 1], axis=-1), chunked=True
                 )
                 blocks[j] = pcm
+                bsize[j] = j + 1 - start_j
             hidden, logits = self(self.audio_in.frames(codes)[:, None], cache)
             outs = (pcm, hidden, logits)
             mx.async_eval(*(o for o in outs if o is not None))
@@ -438,18 +455,25 @@ class Model(nn.Module):
                     hazard = 1 - (1 - hazard) * (1 - eos_prob)
                     if eos_top or eos_prob >= 0.35 or hazard >= 0.6:
                         break
-                if stream and pending_frames >= chunk_frames:
+                if stream and pending_frames > 0:
                     yield result(False)
                 total_frames += 1
                 if pcm is not None:
                     pending.append(pcm)
-                    pending_frames += block
+                    pending_frames += bsize[total_frames - 1]
             # Frames accepted since the last full block.
-            rest = total_frames % block
+            done = (
+                0
+                if total_frames < first_frames
+                else first_frames
+                + (total_frames - first_frames) // chunk_frames * chunk_frames
+            )
+            rest = total_frames - done
             if rest:
-                end = total_frames - rest + block - 1
+                size = first_frames if done == 0 else chunk_frames
+                end = done + size - 1
                 if end in blocks:  # speculative block covers them; causal => trim
-                    tail = blocks[end][..., : blocks[end].shape[-1] * rest // block]
+                    tail = blocks[end][..., : blocks[end].shape[-1] * rest // size]
                 else:
                     first = total_frames - rest
                     tail = decoder.decode_frames(
