@@ -293,7 +293,7 @@ class MimiStreamingDecoder:
         for c in self._mimi.decoder_cache:
             _reset_kv_cache(c)
 
-    def decode_frames(self, tokens: mx.array) -> mx.array:
+    def decode_frames(self, tokens: mx.array, chunked: bool = False) -> mx.array:
         """Decode a sequence of audio tokens incrementally.
 
         Parameters
@@ -307,10 +307,18 @@ class MimiStreamingDecoder:
         -------
         mx.array
             The decoded waveform for the provided frames.
+        chunked:
+            Decode all frames in a single streaming step (equal to the
+            frame-by-frame result up to floating point rounding).
         """
 
         if tokens.ndim == 2:
             tokens = mx.expand_dims(tokens, 0)
+
+        if chunked:
+            # One streaming step over all T frames: same math, fewer kernel launches
+            # and one read of the decoder weights instead of T.
+            return self._mimi.decode_step(tokens)
 
         pcm = []
         for t in range(tokens.shape[-1]):

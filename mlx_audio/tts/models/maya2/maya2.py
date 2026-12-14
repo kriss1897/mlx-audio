@@ -323,10 +323,11 @@ class Model(nn.Module):
         pending, history = [], []
         chunk_frames = max(1, round(streaming_interval * self.config.frame_rate))
         hazard, total_frames, segment = 0.0, 0, 0
+        pending_frames = 0
         prompt_time = 0.0
 
         def result(final):
-            nonlocal segment
+            nonlocal segment, pending_frames
             audio = mx.concatenate(pending, axis=-1).reshape(-1).astype(mx.float32)
             mx.eval(audio)
             elapsed = time.perf_counter() - start
@@ -356,6 +357,7 @@ class Model(nn.Module):
             )
             segment += 1
             pending.clear()
+            pending_frames = 0
             return item
 
         eos = self.config.codebook_size
@@ -364,6 +366,9 @@ class Model(nn.Module):
         ring = mx.full((max(presence_window, 1),), -1, dtype=mx.int32)
         vocab_ids = mx.arange(eos + 1, dtype=mx.int32)
         cb0_sampler = make_sampler(temp=0.0 if temperature == 0 else 1.0)
+
+        block = chunk_frames
+        all_codes, blocks = [], {}
 
         def frame(hidden, logits, ring):
             """Whole per-frame graph, lazily built: EOS stats, cb0, depth codes,
@@ -391,12 +396,20 @@ class Model(nn.Module):
             codes = self.depth.generate(
                 hidden[:, -1], cb0, memory, depth_temperature, depth_top_k
             )
-            pcm = decoder.decode_frames(codes[:, :, None])
+            all_codes.append(codes[:, :, None])
+            j = len(all_codes) - 1
+            pcm = None
+            if (j + 1) % block == 0:
+                # Decode a whole block of frames in one Mimi step (cheaper per frame).
+                pcm = decoder.decode_frames(
+                    mx.concatenate(all_codes[j - block + 1 :], axis=-1), chunked=True
+                )
+                blocks[j] = pcm
             if use_penalty:
                 ring = mx.concatenate([ring[1:], cb0.astype(mx.int32).reshape(1)])
             hidden, logits = self(self.audio_in.frames(codes)[:, None], cache)
             outs = (stats, pcm, hidden, logits, ring)
-            mx.async_eval(*outs)
+            mx.async_eval(*(o for o in outs if o is not None))
             return outs
 
         try:
@@ -414,10 +427,26 @@ class Model(nn.Module):
                     hazard = 1 - (1 - hazard) * (1 - eos_prob)
                     if eos_top or eos_prob >= 0.35 or hazard >= 0.6:
                         break
-                if stream and len(pending) >= chunk_frames:
+                if stream and pending_frames >= chunk_frames:
                     yield result(False)
-                pending.append(pcm)
                 total_frames += 1
+                if pcm is not None:
+                    pending.append(pcm)
+                    pending_frames += block
+            # Frames accepted since the last full block.
+            rest = total_frames % block
+            if rest:
+                end = total_frames - rest + block - 1
+                if end in blocks:  # speculative block covers them; causal => trim
+                    tail = blocks[end][..., : blocks[end].shape[-1] * rest // block]
+                else:
+                    first = total_frames - rest
+                    tail = decoder.decode_frames(
+                        mx.concatenate(all_codes[first:total_frames], axis=-1),
+                        chunked=True,
+                    )
+                pending.append(tail)
+                pending_frames += rest
             if pending:
                 yield result(True)
         finally:
