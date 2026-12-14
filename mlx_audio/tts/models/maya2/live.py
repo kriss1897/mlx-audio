@@ -6,12 +6,13 @@ from pathlib import Path
 #   normal    fp16 depth, 8-bit backbone, 32 codebooks   (audio-preserving)  RTF ~0.8
 #   medium    8-bit depth                                                    RTF ~0.6
 #   low       4-bit depth                                                    RTF ~0.5
-#   very_low  4-bit depth + 4-bit backbone + 24 codebooks                    RTF ~0.4
+#   very_low  4-bit depth + 4-bit backbone (all 32 codebooks)                 RTF ~0.4
+#   (the num_codebooks cut is a separate opt-in override, not part of any preset)
 QUALITY_LEVELS = {
     "normal": dict(depth_bits=None, backbone_bits=None, num_codebooks=None),
     "medium": dict(depth_bits=8, backbone_bits=None, num_codebooks=None),
     "low": dict(depth_bits=4, backbone_bits=None, num_codebooks=None),
-    "very_low": dict(depth_bits=4, backbone_bits=4, num_codebooks=24),
+    "very_low": dict(depth_bits=4, backbone_bits=4, num_codebooks=None),
 }
 
 
