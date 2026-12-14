@@ -148,7 +148,7 @@ class DepthDecoder(nn.Module):
         self._compiled.fns.clear()
         return self
 
-    def _generate(self, hidden, cb0, memory, temperature, top_k):
+    def _generate(self, hidden, cb0, memory, temperature, top_k, n_q):
         sampler = make_sampler(temp=temperature, top_k=min(top_k, self.n_codes))
         # With a single memory token the cross block is a per-layer constant
         # (attention weight is exactly one), so compute it once per call.
@@ -157,7 +157,7 @@ class DepthDecoder(nn.Module):
         )
         codes = [cb0]
         previous = None
-        for level in range(1, self.n_q):
+        for level in range(1, n_q):
             group = GROUP_OF_LEVEL[level]
             if group != previous:
                 cache = [KVCache() for _ in self.cross]
@@ -175,9 +175,20 @@ class DepthDecoder(nn.Module):
             previous = group
         return mx.stack(codes, axis=1)
 
-    def generate(self, hidden, cb0, memory=None, temperature=0.7, top_k=64):
+    def generate(
+        self,
+        hidden,
+        cb0,
+        memory=None,
+        temperature=0.7,
+        top_k=64,
+        num_codebooks=None,
+    ):
+        n_q = self.n_q if num_codebooks is None else int(num_codebooks)
+        if not 2 <= n_q <= self.n_q:
+            raise ValueError(f"num_codebooks must be between 2 and {self.n_q}")
         memory = self.speaker_memory() if memory is None else memory
-        key = (float(temperature), int(top_k))
+        key = (float(temperature), int(top_k), n_q)
         fn = self._compiled.fns.get(key)
         if fn is None:
             state = [self.state, mx.random.state]

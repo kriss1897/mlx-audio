@@ -307,6 +307,7 @@ class Model(nn.Module):
         stream=False,
         streaming_interval=0.32,
         first_streaming_interval=None,
+        num_codebooks=None,
         speed=1.0,
         normalize=True,
         **kwargs,
@@ -323,6 +324,15 @@ class Model(nn.Module):
             raise ValueError("Temperatures and top_k must be nonnegative")
         if not 0 < top_p <= 1 or presence_window < 0:
             raise ValueError("top_p must be in (0, 1] and presence_window nonnegative")
+        n_codebooks = (
+            self.config.num_codebooks
+            if num_codebooks is None
+            else int(num_codebooks)
+        )
+        if not 2 <= n_codebooks <= self.config.num_codebooks:
+            raise ValueError(
+                f"num_codebooks must be between 2 and {self.config.num_codebooks}"
+            )
         if self._tokenizer is None:
             raise RuntimeError(
                 "Load Maya2 with mlx_audio.tts.utils.load() before generating"
@@ -454,7 +464,12 @@ class Model(nn.Module):
             """Rest of the frame, lazily built: depth codes, Mimi block decode and
             the next backbone step. No host sync inside."""
             codes = self.depth.generate(
-                hidden[:, -1], cb0, memory, depth_temperature, depth_top_k
+                hidden[:, -1],
+                cb0,
+                memory,
+                depth_temperature,
+                depth_top_k,
+                num_codebooks=n_codebooks,
             )
             all_codes.append(codes[:, :, None])
             j = len(all_codes) - 1
