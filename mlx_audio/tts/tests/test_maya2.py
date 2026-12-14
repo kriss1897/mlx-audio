@@ -182,8 +182,12 @@ class Codec:
         self.offset = 0
 
     def decode_step(self, codes):
-        self.offset += 1
-        return mx.full((1, 1, 1920), self.offset / 10)
+        # one 1920-sample frame per input frame (the real codec decodes T frames per call)
+        frames = []
+        for _ in range(codes.shape[-1]):
+            self.offset += 1
+            frames.append(mx.full((1, 1, 1920), self.offset / 10))
+        return mx.concatenate(frames, axis=-1)
 
 
 class ScriptedModel(Model):
@@ -300,3 +304,42 @@ def test_generation_rejects_invalid_requests(kwargs):
     model._tokenizer = Tokenizer()
     with pytest.raises(ValueError):
         next(model.generate("Hello.", **kwargs))
+
+
+def test_first_streaming_interval_smaller_first_chunk_same_audio():
+    model = ScriptedModel(tiny_config())
+    model._tokenizer, model._codec = Tokenizer(), Codec()
+    with patch.object(
+        model.depth, "generate", return_value=mx.ones((1, 32), dtype=mx.int32)
+    ):
+        offline = list(model.generate("Hello.", max_tokens=10, temperature=0))
+        model._steps = 0
+        chunks = list(
+            model.generate(
+                "Hello.",
+                max_tokens=10,
+                temperature=0,
+                stream=True,
+                streaming_interval=0.16,
+                first_streaming_interval=0.08,
+            )
+        )
+        assert chunks[0].audio.size == 1920  # first chunk is one frame
+        assert [c.is_final_chunk for c in chunks][-1] and not any(
+            c.is_final_chunk for c in chunks[:-1]
+        )
+        np.testing.assert_array_equal(
+            np.array(mx.concatenate([c.audio for c in chunks])),
+            np.array(offline[0].audio),
+        )
+
+
+def test_num_codebooks_validation_and_quality_levels():
+    from mlx_audio.tts.models.maya2.live import QUALITY_LEVELS
+
+    assert tuple(QUALITY_LEVELS) == ("normal", "medium", "low", "very_low")
+    assert QUALITY_LEVELS["very_low"]["num_codebooks"] is None
+    model = ScriptedModel(tiny_config())
+    model._tokenizer, model._codec = Tokenizer(), Codec()
+    with pytest.raises(ValueError):
+        list(model.generate("Hello.", num_codebooks=1))
