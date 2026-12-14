@@ -7,6 +7,13 @@ from mlx_audio.lm.sample_utils import make_sampler
 GROUP_OF_LEVEL = (None, *range(8), *([8] * 8), *([9] * 8), *([10] * 7))
 
 
+class _CompiledFns:
+    """Plain holder so compiled functions are not registered as module params."""
+
+    def __init__(self):
+        self.fns = {}
+
+
 class SelfBlock(nn.Module):
     def __init__(self, cfg):
         super().__init__()
@@ -42,6 +49,10 @@ class CrossBlock(nn.Module):
         self.q = nn.Linear(d, d, bias=False)
         self.kv = nn.Linear(d, 2 * d, bias=False)
         self.o = nn.Linear(d, d, bias=False)
+
+    def constant(self, mem):
+        """Output delta when the memory is a single token (see __call__)."""
+        return self.o(mx.split(self.kv(mem), 2, axis=-1)[1])
 
     def __call__(self, x, mem, mask=None):
         b, t, d = x.shape
@@ -86,6 +97,7 @@ class DepthDecoder(nn.Module):
         self.spk_proj_campp = nn.Linear(1024, d, bias=False)
         self.spk_proj_ecapa = nn.Linear(cfg.speaker_dim, d, bias=False)
         self.null_mem = mx.zeros((1, 1, d))
+        self._compiled = _CompiledFns()
 
     def speaker_memory(self, refs=None):
         if refs is None:
@@ -100,10 +112,10 @@ class DepthDecoder(nn.Module):
             [h + self.level_emb.weight[:1], e + self.level_emb(slots + 1)], axis=1
         )
 
-    def run(self, x, group, memory, mask=None, cache=None):
+    def run(self, x, group, memory, mask=None, cache=None, consts=None):
         for i, (block, cross) in enumerate(zip(self.groups[group], self.cross)):
             x = block(x, cache[i] if cache is not None else None)
-            x = cross(x, memory, mask)
+            x = x + consts[i] if consts is not None else cross(x, memory, mask)
         return self.norm(x[:, -1])
 
     def __call__(self, hidden, codes, memory=None, mask=None):
@@ -120,9 +132,13 @@ class DepthDecoder(nn.Module):
             for level in range(1, codes.shape[1])
         ]
 
-    def generate(self, hidden, cb0, memory=None, temperature=0.7, top_k=64):
-        memory = self.speaker_memory() if memory is None else memory
+    def _generate(self, hidden, cb0, memory, temperature, top_k):
         sampler = make_sampler(temp=temperature, top_k=min(top_k, self.n_codes))
+        # With a single memory token the cross block is a per-layer constant
+        # (attention weight is exactly one), so compute it once per call.
+        consts = (
+            [c.constant(memory) for c in self.cross] if memory.shape[1] == 1 else None
+        )
         codes = [cb0]
         previous = None
         for level in range(1, self.n_q):
@@ -136,9 +152,23 @@ class DepthDecoder(nn.Module):
                     self.code_up(self.code_lo(code))[:, None]
                     + self.level_emb.weight[level]
                 )
-            h = self.run(x, group, memory, cache=cache)
+            h = self.run(x, group, memory, cache=cache, consts=consts)
             logits = self.heads[level - 1](h).astype(mx.float32)
             logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
             codes.append(sampler(logprobs))
             previous = group
         return mx.stack(codes, axis=1)
+
+    def generate(self, hidden, cb0, memory=None, temperature=0.7, top_k=64):
+        memory = self.speaker_memory() if memory is None else memory
+        key = (float(temperature), int(top_k))
+        fn = self._compiled.fns.get(key)
+        if fn is None:
+            state = [self.state, mx.random.state]
+            fn = mx.compile(
+                lambda h, c, m: self._generate(h, c, m, *key),
+                inputs=state,
+                outputs=state,
+            )
+            self._compiled.fns[key] = fn
+        return fn(hidden, cb0, memory)
